@@ -1,39 +1,42 @@
 import Cookies from 'js-cookie';
 import { useCallback, useEffect } from 'react';
-import { login } from 'server/login';
+import { getSession, login, logout } from 'server/login';
 import { createState } from 'src/Core/Base/State';
 import { createConsole } from 'src/Core/Util/Console';
 
 const console = createConsole('ManagerUser');
 
-const STORAGE_KEY_USER_ID = 'userId';
-const STORAGE_KEY_AUTH_HASH = 'userHash';
+const LEGACY_STORAGE_KEYS = ['userHash', 'userId'];
+
+function clearLegacyCookies() {
+  for (const key of LEGACY_STORAGE_KEYS) {
+    Cookies.remove(key);
+    Cookies.remove(key, { path: '' });
+  }
+}
 
 export function ManagerUser() {
   const managerUser = ManagerUser.State.useState();
 
   const userLogin = useCallback(
     async (userId, password) => {
-      userId = userId.toLowerCase().replace(/[^a-z0-9]/g, '');
-      managerUser((draft) => {
-        draft.hash = null;
-      });
+      const normalizedUserId = userId.toLowerCase().replace(/[^a-z0-9]/g, '');
       try {
-        const result = await login(userId, password);
-        const { hash, error } = result;
-        if (hash) {
+        const result = await login(normalizedUserId, password);
+        if (result?.loggedIn) {
           managerUser((draft) => {
-            draft.userId = userId;
-            draft.hash = hash;
+            draft.userId = result.userId || normalizedUserId;
             draft.loggedIn = true;
           });
           return;
         }
-        if (error) {
-          throw new Error(error);
+        if (result?.error) {
+          throw new Error(result.error);
         }
+        throw new Error('UNKNOWN_ERROR');
       } catch (error) {
         managerUser((draft) => {
+          draft.userId = null;
           draft.loggedIn = false;
         });
         console.error(error);
@@ -43,69 +46,59 @@ export function ManagerUser() {
     [managerUser],
   );
 
-  const userLogout = useCallback(() => {
-    managerUser((draft) => {
-      draft.userId = null;
-      draft.hash = null;
-      draft.loggedIn = false;
-    });
+  const userLogout = useCallback(async () => {
+    try {
+      await logout();
+    } catch (error) {
+      console.error(error);
+    } finally {
+      clearLegacyCookies();
+      managerUser((draft) => {
+        draft.userId = null;
+        draft.loggedIn = false;
+      });
+    }
   }, [managerUser]);
 
   useEffect(() => {
+    clearLegacyCookies();
     managerUser((draft) => {
       draft.login = userLogin;
       draft.logout = userLogout;
     });
-    const userId = Cookies.get(STORAGE_KEY_USER_ID);
-    const hash = Cookies.get(STORAGE_KEY_AUTH_HASH);
-    if (!userId || !hash) {
-      managerUser((draft) => {
-        draft.loggedIn = false;
-      });
-      return;
-    }
-    managerUser((draft) => {
-      draft.userId = userId;
-    });
-    login(userId, hash)
+    let active = true;
+    getSession()
       .then((result) => {
-        const { hash: resultHash } = result;
-        if (resultHash !== hash) {
-          console.log('auto login failed', result);
+        if (!active) {
           return;
         }
-        console.log('auto login successful');
-        managerUser((draft) => {
-          draft.hash = hash;
-          draft.loggedIn = true;
-        });
+        if (result?.loggedIn && result.userId) {
+          console.log('auto login successful');
+          managerUser((draft) => {
+            draft.userId = result.userId;
+            draft.loggedIn = true;
+          });
+        } else {
+          managerUser((draft) => {
+            draft.userId = null;
+            draft.loggedIn = false;
+          });
+        }
       })
       .catch(() => {
+        if (!active) {
+          return;
+        }
         console.log('auto login failed');
         managerUser((draft) => {
-          draft.hash = null;
+          draft.userId = null;
           draft.loggedIn = false;
         });
       });
+    return () => {
+      active = false;
+    };
   }, [managerUser, userLogin, userLogout]);
-
-  useEffect(() => {
-    const { userId, hash } = managerUser;
-    if (typeof userId !== 'undefined') {
-      if (userId) {
-        Cookies.set(STORAGE_KEY_USER_ID, userId);
-      } else {
-        Cookies.remove(STORAGE_KEY_USER_ID, { path: '' });
-      }
-    }
-    if (typeof hash !== 'undefined') {
-      if (hash) {
-        Cookies.set(STORAGE_KEY_AUTH_HASH, hash);
-      } else {
-        Cookies.remove(STORAGE_KEY_AUTH_HASH, { path: '' });
-      }
-    }
-  }, [managerUser, managerUser.userId, managerUser.hash]);
 
   return null;
 }
